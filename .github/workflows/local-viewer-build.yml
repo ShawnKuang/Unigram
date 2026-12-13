@@ -1,19 +1,28 @@
-# Local Viewer Build (x64 only, fast gate)
-# Phase 1 deliverable: compile-and-package verification via GitHub Actions.
-# Upstream Unigram has NO .github/workflows; the only official build entry is
-# Build.Modern.ps1 (Modern flavour: .slnx + VS amd64 MSBuild + NativeAOT in Release).
-# This workflow reuses that script verbatim instead of inventing new MSBuild lines.
-# Default Configuration=Debug skips PublishAot/ILC (Telegram.Modern.csproj:51),
-# which is the difference between minutes and "tens of minutes" (Build.Modern.ps1:10).
-# Push trigger is the "local-viewer" branch only: create that branch from
-# develop and add the fork remote before the first push.
+# Local Viewer Build (x64 only)
+# Two modes (input: mode):
+#   compile (default, push trigger) - fast gate: native projects + Telegram_Modern
+#     compile only. No packaging, so no tdjson.dll needed. td_api.tl is copied
+#     from the tdlib submodule exactly like Libraries/tdjson/build.ps1 export does.
+#   package (workflow_dispatch only) - full official path: apply tdjson.patch,
+#     build tdjson.dll via Libraries/tdjson/build.ps1 (CMake, tens of minutes),
+#     then Build.Modern.ps1 packaging. Mirrors Bootstrap.ps1:385-467 + Build.Modern.ps1.
+# Upstream Unigram has NO .github/workflows; MSBuild lines below mirror the
+# official scripts (Build.Modern.ps1:117-149 common/native args, vswhere lookup).
+# Push trigger is the "local-viewer" branch only (fork: ShawnKuang/Unigram).
 name: Local Viewer Build (x64)
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "compile = fast gate (default), package = tdjson CMake build + signed msixbundle"
+        type: choice
+        options:
+          - compile
+          - package
+        default: compile
       configuration:
-        description: "Build configuration (Debug = fast compile gate, no NativeAOT)"
+        description: "Build configuration (Debug = fast, no NativeAOT)"
         type: choice
         options:
           - Debug
@@ -32,11 +41,12 @@ concurrency:
 
 jobs:
   build-x64:
-    name: Build x64 (Modern, single platform)
+    name: Build x64 (${{ inputs.mode || 'compile' }})
     runs-on: windows-latest
-    timeout-minutes: 300
+    timeout-minutes: 330
     env:
       CONFIGURATION: ${{ inputs.configuration || 'Debug' }}
+      MODE: ${{ inputs.mode || 'compile' }}
     steps:
       - name: Checkout (with submodules)
         uses: actions/checkout@v4
@@ -48,7 +58,8 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "== vswhere =="
-          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -property displayName,installationVersion,installationPath
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -property installationVersion
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -property installationPath
           Write-Host "== dotnet SDKs =="
           dotnet --list-sdks
           Write-Host "VCPKG_ROOT=$env:VCPKG_ROOT"
@@ -68,24 +79,23 @@ jobs:
         run: |
           # Directory.Build.props resolves VcpkgRoot as: $env:VCPKG_ROOT, then ..\vcpkg
           # next to the repo, then the copy shipped with Visual Studio.
-          # GitHub windows runners normally provide VCPKG_ROOT; only clone if absent.
+          # FULL clone, not shallow: vcpkg.json pins builtin-baseline c3867e71... and
+          # a shallow clone does not contain that commit (Bootstrap.ps1 clones full too).
           if (-not $env:VCPKG_ROOT -and -not (Test-Path ..\vcpkg\.vcpkg-root)) {
-            # FULL clone, not shallow: vcpkg.json pins builtin-baseline c3867e71... and
-            # a shallow clone does not contain that commit (Bootstrap.ps1 clones full too).
             git clone https://github.com/microsoft/vcpkg ../vcpkg
             ../vcpkg/bootstrap-vcpkg.bat -disableMetrics
           }
 
-      - name: Cache NuGet packages
-        uses: actions/cache@v4
+      - name: Restore NuGet cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.nuget/packages
           key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.config', 'nuget.config') }}
           restore-keys: |
             ${{ runner.os }}-nuget-
 
-      - name: Cache vcpkg installed tree (x64-uwp triplet only)
-        uses: actions/cache@v4
+      - name: Restore vcpkg installed tree cache (x64-uwp only)
+        uses: actions/cache/restore@v4
         with:
           path: |
             vcpkg_installed
@@ -94,18 +104,79 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-vcpkg-x64-uwp-
 
-      # Official single-platform build: native projects first (x64), then
-      # Telegram.Msix.Modern packaging. Debug avoids the NativeAOT ILC pass.
-      - name: Build and package (Build.Modern.ps1, x64)
+      # td_api.tl is gitignored build output: Libraries/tdjson/build.ps1 export
+      # copies it from the tdlib submodule (build.ps1:224, Bootstrap.ps1:461-467).
+      # The schema file itself is checked into tdlib, so no CMake is needed for it.
+      - name: Copy TDLib schema (td_api.tl)
+        shell: pwsh
+        run: Copy-Item -Force Libraries\tdlib\td\generate\scheme\td_api.tl Libraries\tdjson\td_api.tl
+
+      # Package mode only: Bootstrap.ps1:385-467 equivalent (patch + tdjson build).
+      # Produces Libraries\tdjson\x64-uwp\{tdjson.dll,tdjson.pdb,zlib1.dll}.
+      - name: Patch TDLib and build tdjson (package mode)
+        if: env.MODE == 'package'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patch = Join-Path ([System.IO.Path]::GetTempPath()) "ci-tdjson-$PID.patch"
+          $text = [System.IO.File]::ReadAllText('Libraries\tdjson\tdjson.patch').Replace("`r`n", "`n")
+          [System.IO.File]::WriteAllText($patch, $text, (New-Object System.Text.UTF8Encoding $false))
+          git -C Libraries\tdlib apply --reverse --check $patch 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host 'tdjson.patch already applied.' }
+          else { git -C Libraries\tdlib apply --check $patch; if ($LASTEXITCODE -ne 0) { throw 'tdjson.patch does not apply' }; git -C Libraries\tdlib apply $patch }
+          Remove-Item -LiteralPath $patch -Force -ErrorAction SilentlyContinue
+          Push-Location Libraries\tdjson
+          try { & .\build.ps1 -arch x64 -target uwp } finally { Pop-Location }
+
+      # Compile mode: official two-step minus packaging (Build.Modern.ps1:146-149
+      # native first, then the app project through the solution).
+      - name: Build native + app (compile mode)
+        if: env.MODE == 'compile'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $env:PATH = "$installer;$env:PATH"
+          $vs = & (Join-Path $installer 'vswhere.exe') -latest -prerelease -products * -requires Microsoft.Component.MSBuild -property installationPath
+          if (-not $vs) { throw 'No Visual Studio installation with MSBuild was found.' }
+          $msbuild = Join-Path $vs 'MSBuild\Current\Bin\amd64\MSBuild.exe'
+          $common = @("-p:Configuration=$env:CONFIGURATION", '-p:RestorePackagesConfig=true', '-nologo', '-verbosity:minimal', '-m')
+          & $msbuild Telegram.Modern.slnx '-target:Telegram_Native;Telegram_Native_Calls;Telegram_Native_Widgets' -restore '-p:Platform=x64' @common
+          if ($LASTEXITCODE -ne 0) { throw "native build failed with exit code $LASTEXITCODE" }
+          & $msbuild Telegram.Modern.slnx '-target:Telegram_Modern' -restore '-p:Platform=x64' @common
+          if ($LASTEXITCODE -ne 0) { throw "app compile failed with exit code $LASTEXITCODE" }
+
+      - name: Build and package (package mode)
+        if: env.MODE == 'package'
         shell: pwsh
         run: ./Build.Modern.ps1 -Platform x64 -Configuration $env:CONFIGURATION -Mode SideloadOnly -Identity Alternative
 
-      - name: Upload msixbundle artifact
+      # Explicit save: the cache post-step does not run on failed builds (run 49077295402/49078094796 evidence).
+      - name: Save NuGet cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.config', 'nuget.config') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save vcpkg installed tree cache
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vcpkg_installed
+            ${{ env.LOCALAPPDATA }}/vcpkg/archives
+          key: ${{ runner.os }}-vcpkg-x64-uwp-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload artifacts
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: unigram-local-viewer-${{ env.CONFIGURATION }}-x64
+          name: unigram-local-viewer-${{ env.MODE }}-${{ env.CONFIGURATION }}-x64
           path: |
             Telegram.Msix.Modern/AppPackages/**/*.msixbundle
             Telegram.Msix.Modern/AppPackages/**/Add-AppDevPackage.ps1
+            Telegram/bin/modern/**/*.exe
+            Telegram/bin/modern/**/*.dll
           if-no-files-found: warn
           retention-days: 14
