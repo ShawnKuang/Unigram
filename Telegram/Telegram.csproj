@@ -871,6 +871,7 @@
     <Compile Include="Td\MockClient.cs" />
     <Compile Include="Td\LocalClient.cs" />
     <Compile Include="Td\LocalStore.cs" />
+    <Compile Include="Td\LocalZhStrings.cs" />
     <Compile Include="Td\PtrClientJson.cs" />
     <Compile Include="Td\TdJsonReader.cs" />
     <Compile Include="Td\Vector.cs" />

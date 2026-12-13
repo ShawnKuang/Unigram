@@ -1,4 +1,4 @@
-﻿<!--
+<!--
   Sdk.props is imported by hand rather than through the Sdk attribute because three properties
   have to be set before it: the two output paths, so this project does not share obj\ and bin\
   with Telegram.csproj, and DefaultItemExcludes, because the default globs would otherwise
@@ -518,8 +518,7 @@
        Reference, so RAR never runs its related-file discovery and without this the symbols are
        missing from every TDLib crash. -->
   <ItemGroup>
-    <ReferenceCopyLocalPaths Include="$(TelegramRoot)Libraries\tdjson\$(TelegramVcpkgTriplet)\tdjson.dll" />
-    <ReferenceCopyLocalPaths Include="$(TelegramRoot)Libraries\tdjson\$(TelegramVcpkgTriplet)\tdjson.pdb" />
+    <!-- Fork: tdjson.dll/pdb not copied - the local engine never loads tdjson. -->
     <ReferenceCopyLocalPaths Include="$(TelegramRoot)Libraries\tdjson\$(TelegramVcpkgTriplet)\zlib1.dll" />
   </ItemGroup>
 

@@ -105,6 +105,11 @@ namespace Telegram.Td
             Post(EmitWaitParameters);
         }
 
+        private static bool IsChinese(string? languageCode)
+        {
+            return languageCode != null && languageCode.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>Synchronous requests (<see cref="Client.Execute"/>) answered locally.</summary>
         public static Object ExecuteLocal(Function function)
         {
@@ -112,7 +117,11 @@ namespace Telegram.Td
             {
                 // No language database on disk: the caller falls back to the strings
                 // the app ships with, exactly as it does for MockClient pack misses.
+                case GetLanguagePackString pack when IsChinese(pack.LanguageCode) && LocalZhStrings.TryGet(pack.Key, out var value):
+                    return new LanguagePackStringValueOrdinary(value);
                 case GetLanguagePackString:
+                    // Misses (and every other language) fall back to the app's embedded
+                    // English table, as upstream does without a downloaded pack.
                     return new Error(404, "Not Found");
                 case GetThemeParametersJsonString:
                     return new Text(string.Empty);
@@ -278,7 +287,15 @@ namespace Telegram.Td
 
         private void EmitChatRow(LocalStore.ChatRow row)
         {
-            if (row.BasicGroupId != 0)
+            if (row.TypeJson.IndexOf("chatTypeSupergroup", StringComparison.Ordinal) >= 0)
+            {
+                Emit(new JsonObject
+                {
+                    ["@type"] = "updateSupergroup",
+                    ["supergroup"] = LocalStore.BuildSupergroupJson(row.BasicGroupId, row.MemberCount)
+                }.ToJsonString());
+            }
+            else if (row.BasicGroupId != 0)
             {
                 Emit(new JsonObject
                 {
@@ -354,6 +371,52 @@ namespace Telegram.Td
                     return DeleteMessagesJson(request);
                 case "createNewBasicGroupChat":
                     return CreateBasicGroupJson(request);
+                case "getLocalizationTargetInfo":
+                    return LocalizationInfoJson();
+                case "getContacts":
+                    return UsersJson();
+                case "createNewSupergroupChat":
+                    return CreateSupergroupJson(request);
+                case "getSupergroup":
+                    return GetSupergroupJson(ReadLong(request["supergroup_id"]));
+                case "getSupergroupFullInfo":
+                    return GetSupergroupFullInfoJson(ReadLong(request["supergroup_id"]));
+                case "getChatMember":
+                    return ChatMemberJsonFrom(request);
+                case "getChatMembers":
+                    return ChatMembersJson(request);
+                case "toggleChatIsMarkedAsUnread":
+                    var unreadChatId = ReadLong(request["chat_id"]);
+                    var markedUnread = ReadBool(request["is_marked_as_unread"]);
+                    Post(() => Emit(new JsonObject { ["@type"] = "updateChatIsMarkedAsUnread", ["chat_id"] = unreadChatId, ["is_marked_as_unread"] = markedUnread }.ToJsonString()));
+                    return OkJson;
+                case "getArchiveChatListSettings":
+                    return "{\"@type\":\"archiveChatListSettings\",\"archive_and_mute_new_chats_from_unknown_users\":false,\"keep_unmuted_chats_archived\":false,\"keep_chats_from_folders_archived\":false}";
+                case "setArchiveChatListSettings":
+                    return OkJson;
+                case "setChatNotificationSettings":
+                    var settingsChatId = ReadLong(request["chat_id"]);
+                    var settingsNode = request["notification_settings"]?.DeepClone();
+                    Post(() => Emit(new JsonObject { ["@type"] = "updateChatNotificationSettings", ["chat_id"] = settingsChatId, ["notification_settings"] = settingsNode }.ToJsonString()));
+                    return OkJson;
+                case "forwardMessages":
+                    return ForwardMessagesJson(request);
+                case "pinChatMessage":
+                    return PinChatMessageJson(request, true);
+                case "unpinChatMessage":
+                    return PinChatMessageJson(request, false);
+                case "getChatPinnedMessage":
+                    return PinnedMessageJson(ReadLong(request["chat_id"]));
+                case "getInstalledStickerSets":
+                    return "{\"@type\":\"stickerSets\",\"total_count\":0,\"sets\":[]}";
+                case "getRecentStickers":
+                case "searchStickers":
+                case "getCustomEmojiStickers":
+                    return "{\"@type\":\"stickers\",\"stickers\":[]}";
+                case "searchMessages":
+                    return "{\"@type\":\"foundMessages\",\"total_count\":0,\"messages\":[],\"next_offset\":\"\"}";
+                case "getUserPrivacySettingRules":
+                    return "{\"@type\":\"userPrivacySettingsRules\",\"rules\":[]}";
                 case "close":
                 case "destroy":
                 case "logOut":
@@ -395,6 +458,237 @@ namespace Telegram.Td
                 if (row.BasicGroupId == basicGroupId)
                 {
                     return LocalStore.BuildBasicGroupJson(basicGroupId, row.MemberCount).ToJsonString();
+                }
+            }
+            return NotFoundJson;
+        }
+
+        private string LocalizationInfoJson()
+        {
+            JsonObject Pack(string id, string name, string nativeName, string pluralCode, bool installed, int translated)
+            {
+                return new JsonObject
+                {
+                    ["@type"] = "languagePackInfo",
+                    ["id"] = id,
+                    ["base_language_pack_id"] = string.Empty,
+                    ["name"] = name,
+                    ["native_name"] = nativeName,
+                    ["plural_code"] = pluralCode,
+                    ["is_official"] = true,
+                    ["is_rtl"] = false,
+                    ["is_beta"] = false,
+                    ["is_installed"] = installed,
+                    ["total_string_count"] = 7237,
+                    ["translated_string_count"] = translated,
+                    ["local_string_count"] = 0,
+                    ["translation_url"] = string.Empty
+                };
+            }
+
+            return new JsonObject
+            {
+                ["@type"] = "localizationTargetInfo",
+                ["language_packs"] = new JsonArray
+                {
+                    Pack("en", "English", "English", "en", true, 7237),
+                    Pack("zh-Hans", "Chinese (Simplified)", "简体中文", "zh", true, 270),
+                    Pack("zh-Hant", "Chinese (Traditional)", "繁體中文", "zh", true, 0)
+                }
+            }.ToJsonString();
+        }
+
+        private string UsersJson()
+        {
+            var ids = _store.ListUserIds();
+            return new JsonObject
+            {
+                ["@type"] = "users",
+                ["total_count"] = ids.Count,
+                ["user_ids"] = ToJsonArray(ids)
+            }.ToJsonString();
+        }
+
+        private string CreateSupergroupJson(JsonObject request)
+        {
+            var title = (string?)request["title"] ?? string.Empty;
+            var isChannel = ReadBool(request["is_channel"]);
+            var supergroupId = _store.AllocateSupergroupId();
+            var row = new LocalStore.ChatRow
+            {
+                Id = -supergroupId,
+                Title = title.Length > 0 ? title : (isChannel ? "Channel" : "Group"),
+                TypeJson = "{\"@type\":\"chatTypeSupergroup\",\"supergroup_id\":" + supergroupId.ToString(CultureInfo.InvariantCulture) + "}",
+                PeerId = 0,
+                BasicGroupId = supergroupId,
+                MemberCount = 1
+            };
+            _store.InsertChat(row);
+            Post(() => EmitChatRow(row));
+            return BuildChatJson(row).ToJsonString();
+        }
+
+        private LocalStore.ChatRow? FindSupergroupRow(long supergroupId)
+        {
+            foreach (var row in _store.ListChats())
+            {
+                if (row.BasicGroupId == supergroupId && row.TypeJson.IndexOf("chatTypeSupergroup", StringComparison.Ordinal) >= 0)
+                {
+                    return row;
+                }
+            }
+            return null;
+        }
+
+        private string GetSupergroupJson(long supergroupId)
+        {
+            var row = FindSupergroupRow(supergroupId);
+            return row != null ? LocalStore.BuildSupergroupJson(supergroupId, row.MemberCount).ToJsonString() : NotFoundJson;
+        }
+
+        private string GetSupergroupFullInfoJson(long supergroupId)
+        {
+            var row = FindSupergroupRow(supergroupId);
+            if (row == null)
+            {
+                return NotFoundJson;
+            }
+            return new JsonObject
+            {
+                ["@type"] = "supergroupFullInfo",
+                ["description"] = string.Empty,
+                ["member_count"] = row.MemberCount,
+                ["administrator_count"] = 0,
+                ["restricted_count"] = 0,
+                ["banned_count"] = 0,
+                ["linked_chat_id"] = 0L,
+                ["slow_mode_delay"] = 0
+            }.ToJsonString();
+        }
+
+        private static JsonObject ChatMemberNode(long userId)
+        {
+            return new JsonObject
+            {
+                ["@type"] = "chatMember",
+                ["member_id"] = new JsonObject { ["@type"] = "messageSenderUser", ["user_id"] = userId },
+                ["tag"] = string.Empty,
+                ["inviter_user_id"] = MyId,
+                ["joined_chat_date"] = LocalStore.Now(),
+                ["status"] = new JsonObject { ["@type"] = "chatMemberStatusMember", ["member_until_date"] = 0 }
+            };
+        }
+
+        private string ChatMemberJsonFrom(JsonObject request)
+        {
+            var senderId = request["member_id"] is JsonObject member ? ReadLong(member["user_id"]) : 0L;
+            return ChatMemberNode(senderId).ToJsonString();
+        }
+
+        private string ChatMembersJson(JsonObject request)
+        {
+            var limit = (int)ReadLong(request["limit"]);
+            var members = new JsonArray();
+            foreach (var userId in _store.ListUserIds())
+            {
+                if (limit > 0 && members.Count >= limit)
+                {
+                    break;
+                }
+                members.Add(ChatMemberNode(userId));
+            }
+            return new JsonObject
+            {
+                ["@type"] = "chatMembers",
+                ["total_count"] = _store.ListUserIds().Count,
+                ["members"] = members
+            }.ToJsonString();
+        }
+
+        private string ForwardMessagesJson(JsonObject request)
+        {
+            var targetChatId = ReadLong(request["chat_id"]);
+            var fromChatId = ReadLong(request["from_chat_id"]);
+            if (_store.GetChat(targetChatId) == null)
+            {
+                return NotFoundJson;
+            }
+
+            var copies = new List<string>();
+            if (request["message_ids"] is JsonArray array)
+            {
+                foreach (var node in array)
+                {
+                    var source = _store.GetMessage(ReadLong(node));
+                    if (source == null || source.ChatId != fromChatId)
+                    {
+                        continue;
+                    }
+                    var id = _store.AllocateMessageId();
+                    var now = LocalStore.Now();
+                    var message = LocalStore.BuildMessageJson(id, targetChatId, source.SenderId, source.SenderId == MyId, source.Text, now, 0);
+                    if (JsonNode.Parse(source.ContentJson) is JsonObject sourceMessage && sourceMessage["content"] is JsonObject content)
+                    {
+                        message["content"] = content.DeepClone();
+                    }
+                    var json = message.ToJsonString();
+                    _store.InsertMessage(new LocalStore.MessageRow
+                    {
+                        Id = id,
+                        ChatId = targetChatId,
+                        SenderId = source.SenderId,
+                        IsOutgoing = source.SenderId == MyId,
+                        Date = now,
+                        EditDate = 0,
+                        ReplyToId = 0,
+                        Text = source.Text,
+                        ContentJson = json
+                    });
+                    copies.Add(json);
+                }
+            }
+
+            if (copies.Count > 0)
+            {
+                Post(() =>
+                {
+                    foreach (var copy in copies)
+                    {
+                        Emit(new JsonObject { ["@type"] = "updateNewMessage", ["message"] = JsonNode.Parse(copy) }.ToJsonString());
+                    }
+                    Emit(BuildLastMessageUpdate(targetChatId, _store.GetLastMessage(targetChatId)));
+                });
+            }
+
+            return new JsonObject
+            {
+                ["@type"] = "messages",
+                ["total_count"] = copies.Count,
+                ["messages"] = ToJsonArray(copies)
+            }.ToJsonString();
+        }
+
+        private string PinChatMessageJson(JsonObject request, bool pin)
+        {
+            var chatId = ReadLong(request["chat_id"]);
+            if (_store.GetChat(chatId) == null)
+            {
+                return NotFoundJson;
+            }
+            var messageId = pin ? ReadLong(request["message_id"]) : 0L;
+            _store.SetMeta("pinned:" + chatId.ToString(CultureInfo.InvariantCulture), messageId.ToString(CultureInfo.InvariantCulture));
+            return OkJson;
+        }
+
+        private string PinnedMessageJson(long chatId)
+        {
+            var raw = _store.GetMeta("pinned:" + chatId.ToString(CultureInfo.InvariantCulture));
+            if (raw != null && long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var messageId) && messageId != 0)
+            {
+                var row = _store.GetMessage(messageId);
+                if (row != null && row.ChatId == chatId)
+                {
+                    return row.ContentJson;
                 }
             }
             return NotFoundJson;

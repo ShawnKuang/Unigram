@@ -109,6 +109,14 @@ namespace Telegram.Td
             return next;
         }
 
+        public long AllocateSupergroupId()
+        {
+            var next = long.TryParse(GetMeta("next_supergroup_id"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+                ? value : 8000001L;
+            SetMeta("next_supergroup_id", (next + 1).ToString(CultureInfo.InvariantCulture));
+            return next;
+        }
+
         // ------------------------------------------------------------------ users
 
         public void UpsertUser(long id, string userJson)
@@ -584,6 +592,41 @@ namespace Telegram.Td
                 ["status"] = new JsonObject { ["@type"] = "chatMemberStatusMember", ["member_until_date"] = 0 },
                 ["is_active"] = true,
                 ["upgraded_to_supergroup_id"] = 0L
+            };
+        }
+
+        public static JsonObject BuildSupergroupJson(long supergroupId, int memberCount)
+        {
+            return new JsonObject
+            {
+                ["@type"] = "supergroup",
+                ["id"] = supergroupId,
+                ["usernames"] = new JsonObject
+                {
+                    ["@type"] = "usernames",
+                    ["active_usernames"] = new JsonArray(),
+                    ["disabled_usernames"] = new JsonArray(),
+                    ["editable_username"] = string.Empty,
+                    ["collectible_usernames"] = new JsonArray()
+                },
+                ["date"] = Now(),
+                ["status"] = new JsonObject { ["@type"] = "chatMemberStatusMember", ["member_until_date"] = 0 },
+                ["member_count"] = memberCount,
+                ["boost_level"] = 0,
+                ["has_automatic_translation"] = false,
+                ["has_linked_chat"] = false,
+                ["has_location"] = false,
+                ["sign_messages"] = false,
+                ["show_message_sender"] = true,
+                ["is_hidden_from_chat_lists"] = false,
+                ["join_to_send_messages"] = false,
+                ["join_by_request"] = false,
+                ["is_forum"] = false,
+                ["has_forum_topics"] = false,
+                ["is_verified"] = false,
+                ["is_restricted"] = false,
+                ["is_scam"] = false,
+                ["is_fake"] = false
             };
         }
 

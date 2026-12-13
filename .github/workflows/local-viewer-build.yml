@@ -196,14 +196,22 @@ jobs:
             ${{ env.LOCALAPPDATA }}/vcpkg/archives
           key: ${{ runner.os }}-vcpkg-x64-uwp-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Upload artifacts
-        if: ${{ !cancelled() }}
+      - name: Upload compile artifacts
+        if: ${{ !cancelled() && env.MODE == 'compile' }}
         uses: actions/upload-artifact@v4
         with:
           name: unigram-local-viewer-${{ env.MODE }}-${{ env.CONFIGURATION }}-x64
           path: |
-            Telegram.Msix.Modern/AppPackages/**
             Telegram/bin/modern/**/*.exe
             Telegram/bin/modern/**/*.dll
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload package artifacts
+        if: ${{ !cancelled() && env.MODE == 'package' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: unigram-local-viewer-${{ env.MODE }}-${{ env.CONFIGURATION }}-x64
+          path: Telegram.Msix.Modern/AppPackages/**
           if-no-files-found: warn
           retention-days: 14
