@@ -176,6 +176,7 @@ jobs:
           # mspdbcmf (symbol-package PDB conversion) crashes deterministically on the
           # hosted runner (MSB6006, twice); sideload test bundles do not need .appxsym.
           $env:LocalViewerSymbolPackage = 'false'
+          & msbuild Telegram.Msix.Modern\Telegram.Msix.Modern.wapproj -getProperty:AppxSymbolPackageEnabled -p:Platform=x64 -p:Configuration=$env:CONFIGURATION 2>&1 | Select-Object -Last 5
           ./Build.Modern.ps1 -Platform x64 -Configuration $env:CONFIGURATION -Mode SideloadOnly -Identity Alternative
 
       # Explicit save: the cache post-step does not run on failed builds (run 49077295402/49078094796 evidence).
