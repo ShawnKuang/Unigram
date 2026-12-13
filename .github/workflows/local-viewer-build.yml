@@ -104,6 +104,22 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-vcpkg-x64-uwp-
 
+      - name: Resolve TDLib commit
+        id: tdlib
+        shell: pwsh
+        run: $sha = git -C Libraries/tdlib rev-parse HEAD; "sha=$sha" >> $env:GITHUB_OUTPUT
+
+      # tdjson.dll/pdb/zlib1.dll (Libraries/tdjson/x64-uwp) are required by
+      # Telegram.Modern.csproj ReferenceCopyLocalPaths even for a plain compile
+      # (MSB3030 otherwise). They come from the CMake tdjson build below; cache
+      # the exported folder keyed by the exact tdlib commit + build inputs.
+      - name: Restore tdjson cache (x64-uwp export)
+        id: tdjson-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: Libraries/tdjson/x64-uwp
+          key: tdjson-x64-uwp-${{ steps.tdlib.outputs.sha }}-${{ hashFiles('Libraries/tdjson/build.ps1', 'Libraries/tdjson/tdjson.patch', 'vcpkg.json') }}
+
       # td_api.tl is gitignored build output: Libraries/tdjson/build.ps1 export
       # copies it from the tdlib submodule (build.ps1:224, Bootstrap.ps1:461-467).
       # The schema file itself is checked into tdlib, so no CMake is needed for it.
@@ -111,10 +127,10 @@ jobs:
         shell: pwsh
         run: Copy-Item -Force Libraries\tdlib\td\generate\scheme\td_api.tl Libraries\tdjson\td_api.tl
 
-      # Package mode only: Bootstrap.ps1:385-467 equivalent (patch + tdjson build).
+      # Both modes: Bootstrap.ps1:385-467 equivalent (patch + tdjson build), skipped on cache hit.
       # Produces Libraries\tdjson\x64-uwp\{tdjson.dll,tdjson.pdb,zlib1.dll}.
-      - name: Patch TDLib and build tdjson (package mode)
-        if: env.MODE == 'package'
+      - name: Patch TDLib and build tdjson (cache miss only)
+        if: steps.tdjson-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -127,6 +143,13 @@ jobs:
           Remove-Item -LiteralPath $patch -Force -ErrorAction SilentlyContinue
           Push-Location Libraries\tdjson
           try { & .\build.ps1 -arch x64 -target uwp } finally { Pop-Location }
+
+      - name: Save tdjson cache
+        if: ${{ !cancelled() && steps.tdjson-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: Libraries/tdjson/x64-uwp
+          key: tdjson-x64-uwp-${{ steps.tdlib.outputs.sha }}-${{ hashFiles('Libraries/tdjson/build.ps1', 'Libraries/tdjson/tdjson.patch', 'vcpkg.json') }}
 
       # Compile mode: official two-step minus packaging (Build.Modern.ps1:146-149
       # native first, then the app project through the solution).
