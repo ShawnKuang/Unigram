@@ -1,0 +1,109 @@
+# Local Viewer Build (x64 only, fast gate)
+# Phase 1 deliverable: compile-and-package verification via GitHub Actions.
+# Upstream Unigram has NO .github/workflows; the only official build entry is
+# Build.Modern.ps1 (Modern flavour: .slnx + VS amd64 MSBuild + NativeAOT in Release).
+# This workflow reuses that script verbatim instead of inventing new MSBuild lines.
+# Default Configuration=Debug skips PublishAot/ILC (Telegram.Modern.csproj:51),
+# which is the difference between minutes and "tens of minutes" (Build.Modern.ps1:10).
+# Push trigger is the "local-viewer" branch only: create that branch from
+# develop and add the fork remote before the first push.
+name: Local Viewer Build (x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration (Debug = fast compile gate, no NativeAOT)"
+        type: choice
+        options:
+          - Debug
+          - Release
+        default: Debug
+  push:
+    branches:
+      - local-viewer
+
+permissions:
+  contents: read
+
+concurrency:
+  group: local-viewer-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-x64:
+    name: Build x64 (Modern, single platform)
+    runs-on: windows-latest
+    timeout-minutes: 300
+    env:
+      CONFIGURATION: ${{ inputs.configuration || 'Debug' }}
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Diagnostics (runner toolchain reality check)
+        shell: pwsh
+        run: |
+          Write-Host "== vswhere =="
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -products * -property displayName,installationVersion,installationPath
+          Write-Host "== dotnet SDKs =="
+          dotnet --list-sdks
+          Write-Host "VCPKG_ROOT=$env:VCPKG_ROOT"
+          git submodule status
+
+      - name: Setup MSBuild (latest Visual Studio)
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+          include-prerelease: true
+
+      - name: Ensure vcpkg next to the repo (Bootstrap.ps1 layout)
+        shell: pwsh
+        run: |
+          # Directory.Build.props resolves VcpkgRoot as: $env:VCPKG_ROOT, then ..\vcpkg
+          # next to the repo, then the copy shipped with Visual Studio.
+          # GitHub windows runners normally provide VCPKG_ROOT; only clone if absent.
+          if (-not $env:VCPKG_ROOT -and -not (Test-Path ..\vcpkg\.vcpkg-root)) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg ../vcpkg
+            ../vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          }
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.config', 'nuget.config') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Cache vcpkg installed tree (x64-uwp triplet only)
+        uses: actions/cache@v4
+        with:
+          path: |
+            vcpkg_installed
+            ${{ env.LOCALAPPDATA }}/vcpkg/archives
+          key: ${{ runner.os }}-vcpkg-x64-uwp-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: |
+            ${{ runner.os }}-vcpkg-x64-uwp-
+
+      # Official single-platform build: native projects first (x64), then
+      # Telegram.Msix.Modern packaging. Debug avoids the NativeAOT ILC pass.
+      - name: Build and package (Build.Modern.ps1, x64)
+        shell: pwsh
+        run: ./Build.Modern.ps1 -Platform x64 -Configuration $env:CONFIGURATION -Mode SideloadOnly -Identity Alternative
+
+      - name: Upload msixbundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unigram-local-viewer-${{ env.CONFIGURATION }}-x64
+          path: |
+            Telegram.Msix.Modern/AppPackages/**/*.msixbundle
+            Telegram.Msix.Modern/AppPackages/**/Add-AppDevPackage.ps1
+          if-no-files-found: warn
+          retention-days: 14
