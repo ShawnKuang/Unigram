@@ -14,7 +14,9 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
+using Telegram.Common;
 using Telegram.Td.Api;
+using JsonValue = System.Text.Json.Nodes.JsonValue;
 
 #nullable enable
 
