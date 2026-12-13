@@ -1,4 +1,4 @@
-﻿//
+//
 // Copyright (c) Fela Ameghino 2015-2026
 //
 // Distributed under the GNU General Public License v3.0. (See accompanying
@@ -109,11 +109,17 @@ namespace Telegram.Td
 #if DEBUG
         private readonly MockClient? _mock;
 #endif
+        private readonly LocalClient? _local;
 
         public Client(ClientResultHandler updateHandler)
         {
+            if (LocalClient.IsEnabled)
+            {
+                _local = new LocalClient(updateHandler);
+                _clientId = _local.Id;
+            }
 #if DEBUG
-            if (MockClient.IsEnabled)
+            else if (MockClient.IsEnabled)
             {
                 _mock = new MockClient(updateHandler);
                 _clientId = _mock.Id;
@@ -134,6 +140,11 @@ namespace Telegram.Td
 
         public unsafe void Send(Function function, Action<Object>? handler = null)
         {
+            if (_local != null)
+            {
+                _local.Send(function, handler);
+                return;
+            }
 #if DEBUG
             if (_mock != null)
             {
@@ -177,6 +188,10 @@ namespace Telegram.Td
         /// <exception cref="NullReferenceException">Thrown when query is null.</exception>
         public static unsafe Object Execute(Function function)
         {
+            if (LocalClient.IsEnabled)
+            {
+                return LocalClient.ExecuteLocal(function);
+            }
 #if DEBUG
             // The mock's pack is in no database TDLib could read.
             if (function is GetLanguagePackString languagePackString && MockClient.Language != null)
@@ -251,6 +266,11 @@ namespace Telegram.Td
         /// </summary>
         public static void Run()
         {
+            if (LocalClient.IsEnabled)
+            {
+                // The local engine dispatches on its own thread; td_receive never runs.
+                return;
+            }
             while (true)
             {
                 var response = Receive(300.0, out int client_id, out long request_id);
@@ -359,6 +379,14 @@ namespace Telegram.Td
 
         public static void SetLogMessageCallback(int max_verbosity_level, LogMessageCallback callback)
         {
+            if (LocalClient.IsEnabled)
+            {
+                lock (_logMutex)
+                {
+                    _logMessageCallback = callback;
+                }
+                return;
+            }
             lock (_logMutex)
             {
                 if (callback == null)
