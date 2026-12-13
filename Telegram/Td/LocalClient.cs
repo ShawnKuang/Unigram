@@ -185,7 +185,7 @@ namespace Telegram.Td
                 try
                 {
                     var dbPath = Path.Combine(folderPath, "archive.db");
-                    if (!File.Exists(dbPath))
+                    if (!System.IO.File.Exists(dbPath))
                     {
                         throw new FileNotFoundException(dbPath);
                     }
