@@ -202,8 +202,7 @@ jobs:
         with:
           name: unigram-local-viewer-${{ env.MODE }}-${{ env.CONFIGURATION }}-x64
           path: |
-            Telegram.Msix.Modern/AppPackages/**/*.msixbundle
-            Telegram.Msix.Modern/AppPackages/**/Add-AppDevPackage.ps1
+            Telegram.Msix.Modern/AppPackages/**
             Telegram/bin/modern/**/*.exe
             Telegram/bin/modern/**/*.dll
           if-no-files-found: warn
