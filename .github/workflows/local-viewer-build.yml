@@ -70,7 +70,9 @@ jobs:
           # next to the repo, then the copy shipped with Visual Studio.
           # GitHub windows runners normally provide VCPKG_ROOT; only clone if absent.
           if (-not $env:VCPKG_ROOT -and -not (Test-Path ..\vcpkg\.vcpkg-root)) {
-            git clone --depth 1 https://github.com/microsoft/vcpkg ../vcpkg
+            # FULL clone, not shallow: vcpkg.json pins builtin-baseline c3867e71... and
+            # a shallow clone does not contain that commit (Bootstrap.ps1 clones full too).
+            git clone https://github.com/microsoft/vcpkg ../vcpkg
             ../vcpkg/bootstrap-vcpkg.bat -disableMetrics
           }
 
