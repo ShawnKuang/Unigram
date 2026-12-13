@@ -285,6 +285,7 @@
                         </controls:SettingsButton.IconSource>
                     </controls:SettingsButton>
                     <controls:SettingsButton x:Name="Privacy"
+                                             Visibility="Collapsed"
                                              Click="Privacy_Click"
                                              Content="{CustomResource PrivacySettings}"
                                              Style="{StaticResource IconBadgeButtonStyle}">
@@ -325,6 +326,7 @@
                         </controls:SettingsButton.IconSource>
                     </controls:SettingsButton>
                     <controls:SettingsButton x:Name="Sessions"
+                                             Visibility="Collapsed"
                                              Click="Sessions_Click"
                                              Content="{CustomResource Devices}"
                                              Style="{StaticResource IconBadgeButtonStyle}">

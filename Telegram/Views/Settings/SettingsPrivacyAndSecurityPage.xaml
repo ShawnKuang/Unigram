@@ -114,6 +114,7 @@
                                              Glyph="&#xE72D;" />
 
                     <controls:SettingsButton Content="{CustomResource Calls}"
+                                             Visibility="Collapsed"
                                              Badge="{x:Bind ViewModel.AllowCallsRules.Badge, Mode=OneWay}"
                                              Click="{x:Bind ViewModel.OpenPhoneCall}"
                                              IsChevronVisible="True"

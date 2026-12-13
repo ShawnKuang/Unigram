@@ -56,6 +56,8 @@ using Windows.UI.Xaml.Input;
 using Windows.UI.Xaml.Media;
 using Windows.UI.Xaml.Media.Animation;
 using Windows.UI.Xaml.Navigation;
+using Windows.Storage;
+using Windows.Storage.Pickers;
 
 namespace Telegram.Views
 {
@@ -3673,7 +3675,7 @@ namespace Telegram.Views
             }
 
             flyout.CreateFlyoutItem(MenuItemContacts, Strings.Contacts, Icons.Person);
-            flyout.CreateFlyoutItem(MenuItemCalls, Strings.Calls, Icons.Call);
+            // Fork (offline viewer): calls are network-only.
 
             if (AppSettings.Appearance.DisableNavigationBar)
             {
@@ -3691,6 +3693,8 @@ namespace Telegram.Views
             }
 
             flyout.CreateFlyoutItem(MenuItemSavedMessages, Strings.SavedMessages, Icons.Bookmark);
+            flyout.CreateFlyoutItem(MenuItemImportLocalChats, "Import local chats", Icons.ArrowImport);
+            flyout.CreateFlyoutItem(MenuItemLocalDatabaseFolder, "Local database folder", Icons.Folder);
 
             // There is no Premium feature to promote it with, so without Premium it isn't offered.
             var options = ViewModel.ClientService.Options;
@@ -3705,6 +3709,64 @@ namespace Telegram.Views
             }
 
             flyout.ShowAt(Photo, FlyoutPlacementMode.BottomEdgeAlignedLeft, animation: MenuFlyoutAnimation.Overlap);
+        }
+
+        // Fork (offline viewer): import a Telegram Desktop JSON export into the local store.
+        private async void MenuItemImportLocalChats()
+        {
+#if WINUI3
+            // WinUI picker returns FileItem; the import entry is wired for Modern/UWP.
+            await Task.CompletedTask;
+#else
+            try
+            {
+                var picker = new FileOpenPicker();
+                picker.SuggestedStartLocation = PickerLocationId.DocumentsLibrary;
+                picker.FileTypeFilter.Add(".json");
+
+                var file = await picker.PickSingleFileAsync(XamlRoot);
+                if (file == null)
+                {
+                    return;
+                }
+
+                var text = await FileIO.ReadTextAsync(file);
+                var local = (ViewModel.ClientService as ClientService)?.Client?.Local;
+                if (local == null)
+                {
+                    return;
+                }
+
+                var result = await local.ImportExportAsync(text);
+                ToastPopup.Show(XamlRoot, $"Imported {result.Messages} messages into {result.Chats} chats", ToastPopupIcon.Copied);
+            }
+            catch { }
+#endif
+        }
+
+        // Fork (offline viewer): choose where local-viewer.db lives (applies on restart).
+        private async void MenuItemLocalDatabaseFolder()
+        {
+#if WINUI3
+            await Task.CompletedTask;
+#else
+            try
+            {
+                var picker = new FolderPicker();
+                picker.SuggestedStartLocation = PickerLocationId.DocumentsLibrary;
+                picker.FileTypeFilter.Add("*");
+
+                var folder = await picker.PickSingleFolderAsync(XamlRoot);
+                if (folder == null)
+                {
+                    return;
+                }
+
+                ApplicationData.Current.LocalSettings.Values["LocalViewerDbFolder"] = folder.Path;
+                ToastPopup.Show(XamlRoot, "Database folder saved. Restart the app to apply.", ToastPopupIcon.Copied);
+            }
+            catch { }
+#endif
         }
 
         private void MenuItemSettings()

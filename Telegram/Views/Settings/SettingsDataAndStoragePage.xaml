@@ -112,7 +112,7 @@
                     </controls:BadgeButton>
                 </controls:HeaderedControl>-->
 
-                <controls:HeaderedControl Header="{CustomResource Proxy}">
+                <controls:HeaderedControl Header="{CustomResource Proxy}" Visibility="Collapsed">
                     <controls:SettingsButton Content="{CustomResource ProxySettings}"
                                              Click="{x:Bind ViewModel.OpenProxy}"
                                              Glyph="&#xEA1A;"

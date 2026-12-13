@@ -17,6 +17,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Telegram.Common;
 using Telegram.Td.Api;
+using Windows.Storage;
 using JsonValue = System.Text.Json.Nodes.JsonValue;
 
 #nullable enable
@@ -81,7 +82,17 @@ namespace Telegram.Td
             LocalStore store;
             try
             {
-                store = new LocalStore(Path.Combine(AppPaths.LocalPath, "local-viewer.db"));
+                var folder = string.Empty;
+                try
+                {
+                    if (ApplicationData.Current.LocalSettings.Values.TryGetValue("LocalViewerDbFolder", out var saved))
+                    {
+                        folder = saved as string ?? string.Empty;
+                    }
+                }
+                catch { }
+                var path = folder.Length > 0 ? Path.Combine(folder, "local-viewer.db") : Path.Combine(AppPaths.LocalPath, "local-viewer.db");
+                store = new LocalStore(path);
             }
             catch (Exception)
             {

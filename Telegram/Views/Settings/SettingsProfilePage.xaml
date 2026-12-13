@@ -1,4 +1,4 @@
-﻿<local:HostedPage x:Class="Telegram.Views.Settings.SettingsProfilePage"
+<local:HostedPage x:Class="Telegram.Views.Settings.SettingsProfilePage"
                   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                   xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
                   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -100,6 +100,7 @@
                                           Footer="{x:Bind ConvertBirthdateFooter(ViewModel.IsBirthdateContactsOnly), Mode=OneWay}"
                                           Click="BirthdatePrivacy_Click">
                     <controls:SettingsButton x:Name="PhoneNumber"
+                                             Visibility="Collapsed"
                                              Click="{x:Bind ViewModel.ChangePhoneNumber}"
                                              Content="{CustomResource PhoneNumberChange2}"
                                              Glyph="&#xF61B;" />
