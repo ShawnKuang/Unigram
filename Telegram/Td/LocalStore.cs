@@ -364,6 +364,317 @@ namespace Telegram.Td
         /// text are imported; service entries and media degrade to text or are skipped.
         /// Returns the chat and user ids touched so the caller can broadcast updates.
         /// </summary>
+        /// <summary>
+        /// Imports a telegram-saver user archive (<c>user_archive/archive.db</c> plus the
+        /// per-user media folders beside it) into the local store: archived profiles become
+        /// users (photo + bio kept), archived groups become supergroup chats, and every
+        /// archived message becomes a row - media messages point at their blob files on
+        /// disk instead of degraded text when the blob is present.
+        /// </summary>
+        public (List<long> ChatIds, List<long> UserIds, int MessageCount) ImportSaverArchive(string archiveDbPath, string archiveRoot)
+        {
+            var src = new LocalDatabase();
+            src.Initialize(archiveDbPath);
+
+            var touchedUsers = new HashSet<long>();
+            var chatIds = new List<long>();
+
+            void EnsureSender(long senderId)
+            {
+                if (touchedUsers.Contains(senderId))
+                {
+                    return;
+                }
+                touchedUsers.Add(senderId);
+                if (_db == null || GetUserJson(senderId) == null)
+                {
+                    UpsertUser(senderId, BuildUserJson(senderId, "用户" + (senderId % 100000).ToString(CultureInfo.InvariantCulture), string.Empty, string.Empty).ToJsonString());
+                }
+            }
+
+            foreach (var row in src.ExecuteSelectionQuery("SELECT user_id, display_name, username, about, common_chats_count, profile_photo_id FROM users"))
+            {
+                var userId = SrcLong(row[0]);
+                if (userId == 0)
+                {
+                    continue;
+                }
+                var displayName = SrcString(row[1]) ?? string.Empty;
+                var username = SrcString(row[2]) ?? string.Empty;
+                var about = SrcString(row[3]) ?? string.Empty;
+                var commonChats = (int)SrcLong(row[4]);
+                var userJson = BuildUserJson(userId, displayName, string.Empty, username);
+                var photoPath = FindProfilePhoto(archiveRoot, userId, SrcLong(row[5]));
+                if (photoPath != null)
+                {
+                    userJson["profile_photo"] = new JsonObject
+                    {
+                        ["@type"] = "photo",
+                        ["id"] = "0",
+                        ["has_stickers"] = false,
+                        ["sizes"] = new JsonArray { ArchivePhotoSize(photoPath) }
+                    };
+                }
+                UpsertUser(userId, userJson.ToJsonString());
+                touchedUsers.Add(userId);
+                SetMeta("fullinfo:" + userId.ToString(CultureInfo.InvariantCulture), new JsonObject
+                {
+                    ["bio"] = about,
+                    ["common_chats_count"] = commonChats
+                }.ToJsonString());
+            }
+
+            var groupInfo = new Dictionary<long, (string Title, int Participants)>();
+            foreach (var row in src.ExecuteSelectionQuery("SELECT raw_id, title, participants_count FROM groups"))
+            {
+                var rawId = SrcLong(row[0]);
+                if (rawId <= 0)
+                {
+                    continue;
+                }
+                var title = SrcString(row[1]) ?? string.Empty;
+                var participants = (int)SrcLong(row[2]);
+                if (!groupInfo.TryGetValue(rawId, out var current) || current.Title.Length == 0 || participants > current.Participants)
+                {
+                    groupInfo[rawId] = (title, participants);
+                }
+            }
+
+            var blobByOccurrence = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var row in src.ExecuteSelectionQuery("SELECT o.cache_label, o.msg_id, o.user_id, o.blob_sha, b.ext FROM occurrences o LEFT JOIN blobs b ON b.sha256 = o.blob_sha"))
+            {
+                var label = SrcString(row[0]);
+                var sha = SrcString(row[3]);
+                if (string.IsNullOrEmpty(label) || string.IsNullOrEmpty(sha))
+                {
+                    continue;
+                }
+                var ownerId = SrcLong(row[2]);
+                var ext = SrcString(row[4]) ?? string.Empty;
+                var path = Path.Combine(archiveRoot, ownerId.ToString(CultureInfo.InvariantCulture), "media", "blobs", sha + ext);
+                blobByOccurrence[label + "|" + SrcLong(row[1]).ToString(CultureInfo.InvariantCulture)] = path;
+            }
+
+            var pending = new List<(long GlobalId, long ChatId, long SenderId, int Date, string Text, long ReplyToSrc, string ChatKey, long SrcMsgId, string CacheLabel, bool HasMedia, string MediaType, string Mime, string MediaName)>();
+            var idMap = new Dictionary<string, long>(StringComparer.Ordinal);
+            var sendersByChat = new Dictionary<long, HashSet<long>>();
+
+            foreach (var row in src.ExecuteSelectionQuery("SELECT chat_key, msg_id, sender_id, date, text, has_media, reply_to, media_type, mime_type, media_name, cache_label FROM messages ORDER BY chat_key, date, msg_id"))
+            {
+                var chatKey = SrcString(row[0]);
+                if (string.IsNullOrEmpty(chatKey) || chatKey.Length < 2 || chatKey[0] != 'g' || !long.TryParse(chatKey.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var rawId))
+                {
+                    continue;
+                }
+                var chatId = -(1000000000000L + rawId);
+                var srcMsgId = SrcLong(row[1]);
+                var senderId = SrcLong(row[2]);
+                if (senderId != 0)
+                {
+                    EnsureSender(senderId);
+                }
+                if (!sendersByChat.TryGetValue(chatId, out var senders))
+                {
+                    senders = new HashSet<long>();
+                    sendersByChat[chatId] = senders;
+                }
+                senders.Add(senderId);
+
+                var globalId = AllocateMessageId();
+                idMap[chatKey + "|" + srcMsgId.ToString(CultureInfo.InvariantCulture)] = globalId;
+                pending.Add((globalId, chatId, senderId, ParseIsoDate(SrcString(row[3])), SrcString(row[4]) ?? string.Empty, SrcLong(row[6]), chatKey, srcMsgId, SrcString(row[10]) ?? string.Empty, SrcLong(row[5]) != 0, SrcString(row[7]) ?? string.Empty, SrcString(row[8]) ?? string.Empty, SrcString(row[9]) ?? string.Empty));
+            }
+
+            foreach (var pair in sendersByChat)
+            {
+                var rawId = -(pair.Key + 1000000000000L);
+                groupInfo.TryGetValue(rawId, out var info);
+                var participants = info.Participants > 0 ? info.Participants : pair.Value.Count;
+                InsertChat(new ChatRow
+                {
+                    Id = pair.Key,
+                    Title = info.Title != null && info.Title.Length > 0 ? info.Title : "Group " + rawId.ToString(CultureInfo.InvariantCulture),
+                    TypeJson = "{\"@type\":\"chatTypeSupergroup\",\"supergroup_id\":" + rawId.ToString(CultureInfo.InvariantCulture) + "}",
+                    PeerId = 0,
+                    BasicGroupId = rawId,
+                    MemberCount = participants
+                });
+                chatIds.Add(pair.Key);
+            }
+
+            foreach (var item in pending)
+            {
+                var replyToGlobal = 0L;
+                if (item.ReplyToSrc != 0 && idMap.TryGetValue(item.ChatKey + "|" + item.ReplyToSrc.ToString(CultureInfo.InvariantCulture), out var mapped))
+                {
+                    replyToGlobal = mapped;
+                }
+
+                string? blobPath = null;
+                if (item.HasMedia && blobByOccurrence.TryGetValue(item.CacheLabel + "|" + item.SrcMsgId.ToString(CultureInfo.InvariantCulture), out var candidate) && File.Exists(candidate))
+                {
+                    blobPath = candidate;
+                }
+
+                JsonObject content;
+                if (blobPath != null && (item.MediaType == "MessageMediaPhoto" || (item.MediaType == "MessageMediaDocument" && item.Mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase))))
+                {
+                    content = ArchivePhotoContent(blobPath, item.Text);
+                }
+                else if (blobPath != null && item.MediaType == "MessageMediaDocument")
+                {
+                    content = ArchiveDocumentContent(blobPath, item.Mime, item.MediaName, item.Text);
+                }
+                else
+                {
+                    content = TextContentJson(item.Text);
+                }
+
+                var message = BuildMessageJson(item.GlobalId, item.ChatId, item.SenderId, false, item.Text, item.Date, replyToGlobal);
+                message["content"] = content;
+                InsertMessage(new MessageRow
+                {
+                    Id = item.GlobalId,
+                    ChatId = item.ChatId,
+                    SenderId = item.SenderId,
+                    IsOutgoing = false,
+                    Date = item.Date,
+                    EditDate = 0,
+                    ReplyToId = replyToGlobal,
+                    Text = item.Text,
+                    ContentJson = message.ToJsonString()
+                });
+            }
+
+            return (chatIds, new List<long>(touchedUsers), pending.Count);
+        }
+
+        private static long SrcLong(object? value)
+        {
+            return value == null ? 0L : Convert.ToInt64(value, CultureInfo.InvariantCulture);
+        }
+
+        private static string? SrcString(object? value)
+        {
+            return value?.ToString();
+        }
+
+        private static int ParseIsoDate(string? value)
+        {
+            if (value != null && DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+            {
+                return (int)parsed.ToUnixTimeSeconds();
+            }
+            return 1700000000;
+        }
+
+        private static string? FindProfilePhoto(string archiveRoot, long userId, long photoId)
+        {
+            if (photoId == 0)
+            {
+                return null;
+            }
+            var dir = Path.Combine(archiveRoot, userId.ToString(CultureInfo.InvariantCulture), "profile_photos");
+            foreach (var ext in new[] { ".jpg", ".jpeg", ".png", ".webp" })
+            {
+                var candidate = Path.Combine(dir, photoId.ToString(CultureInfo.InvariantCulture) + ext);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+            return null;
+        }
+
+        private static JsonObject ArchiveFileJson(string path)
+        {
+            long size = 0;
+            try { size = new FileInfo(path).Length; } catch (Exception) { }
+            return new JsonObject
+            {
+                ["@type"] = "file",
+                ["id"] = 0,
+                ["size"] = size,
+                ["expected_size"] = size,
+                ["local"] = new JsonObject
+                {
+                    ["@type"] = "localFile",
+                    ["path"] = path,
+                    ["can_be_downloaded"] = false,
+                    ["can_be_deleted"] = true,
+                    ["is_downloading_active"] = false,
+                    ["is_downloading_completed"] = true,
+                    ["download_offset"] = 0L,
+                    ["downloaded_prefix_size"] = 0L,
+                    ["downloaded_size"] = size
+                },
+                ["remote"] = new JsonObject
+                {
+                    ["@type"] = "remoteFile",
+                    ["id"] = string.Empty,
+                    ["unique_id"] = string.Empty,
+                    ["is_uploading_active"] = false,
+                    ["is_uploading_completed"] = true,
+                    ["uploaded_size"] = 0L
+                }
+            };
+        }
+
+        private static JsonObject ArchivePhotoSize(string path)
+        {
+            return new JsonObject
+            {
+                ["@type"] = "photoSize",
+                ["type"] = "y",
+                ["photo"] = ArchiveFileJson(path),
+                ["width"] = 0,
+                ["height"] = 0,
+                ["progressive_sizes"] = new JsonArray()
+            };
+        }
+
+        private static JsonObject ArchiveCaption(string text)
+        {
+            return new JsonObject { ["@type"] = "formattedText", ["text"] = text, ["entities"] = new JsonArray() };
+        }
+
+        private static JsonObject ArchivePhotoContent(string path, string caption)
+        {
+            return new JsonObject
+            {
+                ["@type"] = "messagePhoto",
+                ["photo"] = new JsonObject
+                {
+                    ["@type"] = "photo",
+                    ["id"] = "0",
+                    ["has_stickers"] = false,
+                    ["sizes"] = new JsonArray { ArchivePhotoSize(path) }
+                },
+                ["caption"] = ArchiveCaption(caption),
+                ["show_caption_above_media"] = false,
+                ["has_spoiler"] = false
+            };
+        }
+
+        private static JsonObject ArchiveDocumentContent(string path, string mime, string name, string caption)
+        {
+            return new JsonObject
+            {
+                ["@type"] = "messageDocument",
+                ["document"] = new JsonObject
+                {
+                    ["@type"] = "document",
+                    ["id"] = 0L,
+                    ["file_name"] = name.Length > 0 ? name : Path.GetFileName(path),
+                    ["mime_type"] = mime.Length > 0 ? mime : "application/octet-stream",
+                    ["duration"] = 0,
+                    ["date"] = Now(),
+                    ["file"] = ArchiveFileJson(path)
+                },
+                ["caption"] = ArchiveCaption(caption)
+            };
+            }
+
         public (List<long> ChatIds, List<long> UserIds, int MessageCount) ImportTelegramExport(string json)
         {
             var chatIds = new List<long>();

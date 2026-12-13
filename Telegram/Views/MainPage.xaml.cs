@@ -3695,6 +3695,7 @@ namespace Telegram.Views
             flyout.CreateFlyoutItem(MenuItemSavedMessages, Strings.SavedMessages, Icons.Bookmark);
             flyout.CreateFlyoutItem(MenuItemImportLocalChats, "Import local chats", Icons.ArrowImport);
             flyout.CreateFlyoutItem(MenuItemLocalDatabaseFolder, "Local database folder", Icons.Folder);
+            flyout.CreateFlyoutItem(MenuItemImportSaverArchive, "Import saver archive", Icons.Archive);
 
             // There is no Premium feature to promote it with, so without Premium it isn't offered.
             var options = ViewModel.ClientService.Options;
@@ -3766,6 +3767,37 @@ namespace Telegram.Views
                 ToastPopup.Show(XamlRoot, "Database folder saved. Restart the app to apply.", ToastPopupIcon.Copied);
             }
             catch { }
+#endif
+        }
+
+        // Fork (offline viewer): import a telegram-saver user archive folder (archive.db + media).
+        private async void MenuItemImportSaverArchive()
+        {
+#if WINUI3
+            await Task.CompletedTask;
+#else
+            try
+            {
+                var picker = new FolderPicker();
+                picker.SuggestedStartLocation = PickerLocationId.DocumentsLibrary;
+                picker.FileTypeFilter.Add("*");
+
+                var folder = await picker.PickSingleFolderAsync(XamlRoot);
+                if (folder == null)
+                {
+                    return;
+                }
+
+                var local = (ViewModel.ClientService as ClientService)?.Client?.Local;
+                if (local == null)
+                {
+                    return;
+                }
+
+                var result = await local.ImportArchiveFolderAsync(folder.Path);
+                ToastPopup.Show(XamlRoot, $"Imported {result.Messages} messages into {result.Chats} chats", ToastPopupIcon.Copied);
+            }
+            catch { ToastPopup.Show(XamlRoot, "Archive import failed (archive.db not found?)", ToastPopupIcon.Copied); }
 #endif
         }
 

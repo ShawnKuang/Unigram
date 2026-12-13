@@ -172,6 +172,50 @@ namespace Telegram.Td
             return source.Task;
         }
 
+        /// <summary>
+        /// Imports a telegram-saver user archive folder (the one containing archive.db)
+        /// into the local store and broadcasts the new chats/users. Runs on the dispatch
+        /// thread like every other store access.
+        /// </summary>
+        public Task<(int Chats, int Messages)> ImportArchiveFolderAsync(string folderPath)
+        {
+            var source = new TaskCompletionSource<(int Chats, int Messages)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Post(() =>
+            {
+                try
+                {
+                    var dbPath = Path.Combine(folderPath, "archive.db");
+                    if (!File.Exists(dbPath))
+                    {
+                        throw new FileNotFoundException(dbPath);
+                    }
+                    var (chatIds, userIds, count) = _store.ImportSaverArchive(dbPath, folderPath);
+                    foreach (var userId in userIds)
+                    {
+                        var userJson = _store.GetUserJson(userId);
+                        if (userJson != null)
+                        {
+                            Emit(new JsonObject { ["@type"] = "updateUser", ["user"] = JsonNode.Parse(userJson) }.ToJsonString());
+                        }
+                    }
+                    foreach (var chatId in chatIds)
+                    {
+                        var row = _store.GetChat(chatId);
+                        if (row != null)
+                        {
+                            EmitChatRow(row);
+                        }
+                    }
+                    source.SetResult((chatIds.Count, count));
+                }
+                catch (Exception ex)
+                {
+                    source.SetException(ex);
+                }
+            });
+            return source.Task;
+        }
+
         public void Send(Function function, Action<Object>? handler)
         {
             string request;
@@ -344,7 +388,7 @@ namespace Telegram.Td
                     return _store.GetUserJson(ReadLong(request["user_id"])) ?? NotFoundJson;
                 case "getUserFullInfo":
                     var fullInfoUserId = ReadLong(request["user_id"]);
-                    return _store.GetUserJson(fullInfoUserId) != null ? UserFullInfoJson : NotFoundJson;
+                    return UserFullInfoFor(fullInfoUserId);
                 case "getMe":
                     return _store.GetUserJson(MyId) ?? NotFoundJson;
                 case "getBasicGroup":
@@ -692,6 +736,37 @@ namespace Telegram.Td
                 }
             }
             return NotFoundJson;
+        }
+
+        private string UserFullInfoFor(long userId)
+        {
+            if (_store.GetUserJson(userId) == null)
+            {
+                return NotFoundJson;
+            }
+            var meta = _store.GetMeta("fullinfo:" + userId.ToString(CultureInfo.InvariantCulture));
+            if (meta == null)
+            {
+                return UserFullInfoJson;
+            }
+            try
+            {
+                var info = JsonNode.Parse(UserFullInfoJson)!.AsObject();
+                var extra = JsonNode.Parse(meta)!.AsObject();
+                if (extra["bio"] is JsonNode bio)
+                {
+                    info["bio"] = bio.DeepClone();
+                }
+                if (extra["common_chats_count"] is JsonNode common)
+                {
+                    info["common_chats_count"] = common.DeepClone();
+                }
+                return info.ToJsonString();
+            }
+            catch (Exception)
+            {
+                return UserFullInfoJson;
+            }
         }
 
         private string SendMessageJson(JsonObject request)
