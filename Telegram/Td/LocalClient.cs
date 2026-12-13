@@ -9,11 +9,12 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
+using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
+using System.Threading.Tasks;
 using Telegram.Common;
 using Telegram.Td.Api;
 using JsonValue = System.Text.Json.Nodes.JsonValue;
@@ -26,32 +27,24 @@ namespace Telegram.Td
     /// Fork addition: a fully local stand-in for TDLib (this fork is an offline chat
     /// viewer, so <see cref="IsEnabled"/> is unconditionally true). Mirrors the shape of
     /// <see cref="MockClient"/> - requests are answered and updates emitted on one
-    /// dedicated thread, in order, as TDLib's do - but the scenario is built in code:
-    /// one seeded private chat, an in-memory message list, and send-message handling
-    /// that appends to that list and broadcasts the usual updates. Requests that are
-    /// not handled fall back to Ok so no caller is left waiting; Phase 3 replaces
-    /// the fallback case by case as the viewer grows write operations.
+    /// dedicated thread, in order, as TDLib's do - but backed by <see cref="LocalStore"/>
+    /// (SQLite) instead of a scenario file: seeded chat on first run, history paging and
+    /// text search in SQL, send/edit/delete operating on stored rows, and any message
+    /// editable regardless of sender (the point of the fork). Unhandled requests fall
+    /// back to Ok so no caller is left waiting.
     /// </summary>
     public sealed class LocalClient
     {
         /// <summary>Always true in this fork: the app never touches tdjson.dll.</summary>
         public static bool IsEnabled => true;
 
-        private const long MyId = 1000001;
-        private const long PeerId = 2000002;
-        private const long ChatId = 3000003;
+        private const long MyId = LocalStore.MyId;
 
         private const string OkJson = "{\"@type\":\"ok\"}";
         private const string NotFoundJson = "{\"@type\":\"error\",\"code\":404,\"message\":\"Not Found\"}";
         private const string ApplicationConfigJson = "{\"@type\":\"jsonValueObject\",\"members\":[]}";
-
-        // Verbatim completions from MockClient.Templates: what TDLib always sends and
-        // the generated classes leave null when a field is absent.
-        private const string PermissionsJson = """{ "can_send_basic_messages": true, "can_send_audios": true, "can_send_documents": true, "can_send_photos": true, "can_send_videos": true, "can_send_video_notes": true, "can_send_voice_notes": true, "can_send_polls": true, "can_send_other_messages": true, "can_add_link_previews": true, "can_react_to_messages": true, "can_edit_tag": false, "can_change_info": true, "can_invite_users": true, "can_pin_messages": true, "can_create_topics": true }""";
-        private const string NotificationSettingsJson = """{ "@type": "chatNotificationSettings", "use_default_mute_for": true, "mute_for": 0, "use_default_sound": true, "sound_id": "0", "use_default_show_preview": true, "show_preview": true, "use_default_mute_stories": true, "mute_stories": false, "use_default_story_sound": true, "story_sound_id": "0", "use_default_show_story_poster": true, "show_story_poster": true, "use_default_disable_pinned_message_notifications": true, "disable_pinned_message_notifications": false, "use_default_disable_mention_notifications": true, "disable_mention_notifications": false }""";
-        private const string AvailableReactionsJson = """{ "@type": "chatAvailableReactionsAll", "max_reaction_count": 11 }""";
-        private const string VideoChatJson = """{ "@type": "videoChat", "group_call_id": 0, "has_participants": false }""";
         private const string UserFullInfoJson = """{ "@type": "userFullInfo", "can_be_called": true, "supports_video_calls": true, "gift_settings": { "@type": "giftSettings", "show_gift_button": false, "accepted_gift_types": { "@type": "acceptedGiftTypes", "unlimited_gifts": true, "limited_gifts": true, "upgraded_gifts": true, "gifts_from_channels": true, "premium_subscription": true } } }""";
+        private const string BasicGroupFullInfoJson = """{ "@type": "basicGroupFullInfo", "description": "", "creator_user_id": 1000001, "members": [], "can_hide_members": false, "can_toggle_aggressive_anti_spam": false, "bot_commands": [] }""";
 
         private static readonly HashSet<string> _acknowledged = new()
         {
@@ -75,10 +68,7 @@ namespace Telegram.Td
         private static int _nextId = 1 << 20;
 
         private readonly ClientResultHandler _handler;
-
-        // Message JSON, newest first. Only touched on the dispatch thread.
-        private readonly List<(long Id, string Json)> _messages = new();
-        private long _nextMessageId = 6L << 20;
+        private readonly LocalStore _store;
         private bool _started;
 
         public int Id { get; }
@@ -88,19 +78,20 @@ namespace Telegram.Td
             _handler = handler;
             Id = Interlocked.Increment(ref _nextId);
 
-            var now = Now();
-            Seed(2L << 20, PeerId, false, "Hi. This conversation only exists on this machine.", now - 240, 0);
-            Seed(3L << 20, MyId, true, "No Telegram servers involved - everything is local.", now - 180, 0);
-            Seed(4L << 20, PeerId, false, "Right-click any bubble to edit it.", now - 120, 0);
-            Seed(5L << 20, MyId, true, "And sending lands here instantly.", now - 60, 0);
-            Seed(6L << 20, PeerId, false, "Try typing something below.", now - 15, 0);
+            LocalStore store;
+            try
+            {
+                store = new LocalStore(Path.Combine(AppPaths.LocalPath, "local-viewer.db"));
+            }
+            catch (Exception)
+            {
+                // Same SQL code paths, just without persistence.
+                store = new LocalStore(":memory:");
+            }
+            _store = store;
+            _store.SeedIfEmpty();
 
             Post(EmitWaitParameters);
-        }
-
-        private void Seed(long id, long senderId, bool outgoing, string text, int date, long replyToId)
-        {
-            _messages.Insert(0, (id, BuildMessageJson(id, senderId, outgoing, text, date, replyToId).ToJsonString()));
         }
 
         /// <summary>Synchronous requests (<see cref="Client.Execute"/>) answered locally.</summary>
@@ -119,6 +110,46 @@ namespace Telegram.Td
                 default:
                     return new Ok();
             }
+        }
+
+        /// <summary>
+        /// Imports a Telegram Desktop JSON export (<c>result.json</c>) into the local
+        /// store and broadcasts the new chats/users. Runs on the dispatch thread like
+        /// every other store access; Phase 4's file picker calls this.
+        /// </summary>
+        public Task<(int Chats, int Messages)> ImportExportAsync(string json)
+        {
+            var source = new TaskCompletionSource<(int Chats, int Messages)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Post(() =>
+            {
+                try
+                {
+                    var (chatIds, userIds, count) = _store.ImportTelegramExport(json);
+                    foreach (var userId in userIds)
+                    {
+                        var userJson = _store.GetUserJson(userId);
+                        if (userJson != null)
+                        {
+                            Emit(new JsonObject { ["@type"] = "updateUser", ["user"] = JsonNode.Parse(userJson) }.ToJsonString());
+                        }
+                    }
+                    foreach (var chatId in chatIds)
+                    {
+                        var row = _store.GetChat(chatId);
+                        if (row == null)
+                        {
+                            continue;
+                        }
+                        EmitChatRow(row);
+                    }
+                    source.SetResult((chatIds.Count, count));
+                }
+                catch (Exception ex)
+                {
+                    source.SetException(ex);
+                }
+            });
+            return source.Task;
         }
 
         public void Send(Function function, Action<Object>? handler)
@@ -216,16 +247,41 @@ namespace Telegram.Td
                 ["value"] = new JsonObject { ["@type"] = "optionValueInteger", ["value"] = MyId.ToString(CultureInfo.InvariantCulture) }
             }.ToJsonString());
 
-            Emit(UpdateUserJson(BuildUserJson(MyId, "Local", "User", "")));
+            foreach (var userId in _store.ListUserIds())
+            {
+                var userJson = _store.GetUserJson(userId);
+                if (userJson != null)
+                {
+                    Emit(new JsonObject { ["@type"] = "updateUser", ["user"] = JsonNode.Parse(userJson) }.ToJsonString());
+                }
+            }
+
             Emit("{\"@type\":\"updateAuthorizationState\",\"authorization_state\":{\"@type\":\"authorizationStateReady\"}}");
             Emit("{\"@type\":\"updateConnectionState\",\"state\":{\"@type\":\"connectionStateReady\"}}");
-            Emit(UpdateUserJson(BuildUserJson(PeerId, "Local", "Peer", "localpeer")));
-            Emit(new JsonObject { ["@type"] = "updateNewChat", ["chat"] = BuildChatJson() }.ToJsonString());
+
+            foreach (var row in _store.ListChats())
+            {
+                EmitChatRow(row);
+            }
         }
 
-        private static string UpdateUserJson(JsonObject user)
+        private void EmitChatRow(LocalStore.ChatRow row)
         {
-            return new JsonObject { ["@type"] = "updateUser", ["user"] = user }.ToJsonString();
+            if (row.BasicGroupId != 0)
+            {
+                Emit(new JsonObject
+                {
+                    ["@type"] = "updateBasicGroup",
+                    ["basic_group"] = LocalStore.BuildBasicGroupJson(row.BasicGroupId, row.MemberCount)
+                }.ToJsonString());
+            }
+            Emit(new JsonObject { ["@type"] = "updateNewChat", ["chat"] = BuildChatJson(row) }.ToJsonString());
+        }
+
+        private JsonObject BuildChatJson(LocalStore.ChatRow row)
+        {
+            var last = _store.GetLastMessage(row.Id);
+            return LocalStore.BuildChatJson(row, last?.Id ?? 0, last?.Json);
         }
 
         private string Respond(JsonObject request)
@@ -252,27 +308,41 @@ namespace Telegram.Td
                     // list has nothing more to load, and anything else re-asks forever.
                     return NotFoundJson;
                 case "getChat":
-                    return ReadLong(request["chat_id"]) == ChatId ? BuildChatJson().ToJsonString() : NotFoundJson;
+                    var chatRow = _store.GetChat(ReadLong(request["chat_id"]));
+                    return chatRow != null ? BuildChatJson(chatRow).ToJsonString() : NotFoundJson;
                 case "createPrivateChat":
-                    var userId = ReadLong(request["user_id"]);
-                    return userId == MyId || userId == PeerId ? BuildChatJson().ToJsonString() : NotFoundJson;
+                    return CreatePrivateChatJson(ReadLong(request["user_id"]));
                 case "getUser":
-                    return GetUserJson(ReadLong(request["user_id"]));
+                    return _store.GetUserJson(ReadLong(request["user_id"])) ?? NotFoundJson;
                 case "getUserFullInfo":
-                    return ReadLong(request["user_id"]) == MyId || ReadLong(request["user_id"]) == PeerId ? UserFullInfoJson : NotFoundJson;
+                    var fullInfoUserId = ReadLong(request["user_id"]);
+                    return _store.GetUserJson(fullInfoUserId) != null ? UserFullInfoJson : NotFoundJson;
                 case "getMe":
-                    return BuildUserJson(MyId, "Local", "User", "").ToJsonString();
+                    return _store.GetUserJson(MyId) ?? NotFoundJson;
+                case "getBasicGroup":
+                    return GetBasicGroupJson(ReadLong(request["basic_group_id"]));
+                case "getBasicGroupFullInfo":
+                    return GetBasicGroupJson(ReadLong(request["basic_group_id"])) != NotFoundJson ? BasicGroupFullInfoJson : NotFoundJson;
                 case "getChatHistory":
                     return GetHistoryJson(ReadLong(request["chat_id"]), ReadLong(request["from_message_id"]), (int)ReadLong(request["offset"]), (int)ReadLong(request["limit"]));
                 case "searchChatMessages":
                     return SearchJson(ReadLong(request["chat_id"]), (string?)request["query"] ?? string.Empty, ReadLong(request["from_message_id"]), (int)ReadLong(request["offset"]), (int)ReadLong(request["limit"]));
                 case "getMessage":
                 case "getMessageLocally":
-                    return GetMessageJson(ReadLong(request["chat_id"]), ReadLong(request["message_id"])) ?? NotFoundJson;
+                    var message = _store.GetMessage(ReadLong(request["message_id"]));
+                    return message != null && message.ChatId == ReadLong(request["chat_id"]) ? message.ContentJson : NotFoundJson;
                 case "getMessages":
                     return GetMessagesJson(ReadLong(request["chat_id"]), request["message_ids"] as JsonArray);
                 case "sendMessage":
                     return SendMessageJson(request);
+                case "editMessageText":
+                    return EditMessageTextJson(request);
+                case "editMessageCaption":
+                    return EditMessageCaptionJson(request);
+                case "deleteMessages":
+                    return DeleteMessagesJson(request);
+                case "createNewBasicGroupChat":
+                    return CreateBasicGroupJson(request);
                 case "close":
                 case "destroy":
                 case "logOut":
@@ -287,24 +357,44 @@ namespace Telegram.Td
             }
 
             // Fallback for everything not yet implemented: answer Ok so no caller is
-            // left waiting on a Task that never completes. Phase 3 replaces these
-            // case by case with properly typed responses.
+            // left waiting on a Task that never completes. Phase by phase these cases
+            // get properly typed responses instead.
             return OkJson;
+        }
+
+        private string CreatePrivateChatJson(long userId)
+        {
+            foreach (var row in _store.ListChats())
+            {
+                if (row.PeerId == userId)
+                {
+                    return BuildChatJson(row).ToJsonString();
+                }
+            }
+            // InitializeReady asks for a private chat with ourselves (Saved Messages in
+            // TDLib); the response is discarded there, so the first chat will do.
+            var chats = _store.ListChats();
+            return chats.Count > 0 ? BuildChatJson(chats[0]).ToJsonString() : NotFoundJson;
+        }
+
+        private string GetBasicGroupJson(long basicGroupId)
+        {
+            foreach (var row in _store.ListChats())
+            {
+                if (row.BasicGroupId == basicGroupId)
+                {
+                    return LocalStore.BuildBasicGroupJson(basicGroupId, row.MemberCount).ToJsonString();
+                }
+            }
+            return NotFoundJson;
         }
 
         private string SendMessageJson(JsonObject request)
         {
-            if (ReadLong(request["chat_id"]) != ChatId)
+            var chatId = ReadLong(request["chat_id"]);
+            if (_store.GetChat(chatId) == null)
             {
                 return NotFoundJson;
-            }
-
-            var text = string.Empty;
-            if (request["input_message_content"] is JsonObject content
-                && (string?)content["@type"] == "messageText"
-                && content["text"] is JsonObject formatted)
-            {
-                text = (string?)formatted["text"] ?? string.Empty;
             }
 
             var replyToId = 0L;
@@ -313,73 +403,309 @@ namespace Telegram.Td
                 replyToId = ReadLong(reply["message_id"]);
             }
 
-            var id = _nextMessageId;
-            _nextMessageId += 1L << 20;
+            var content = request["input_message_content"] as JsonObject;
+            var (contentJson, text) = BuildOutgoingContent(content);
 
-            var json = BuildMessageJson(id, MyId, true, text, Now(), replyToId).ToJsonString();
-            _messages.Insert(0, (id, json));
+            var id = _store.AllocateMessageId();
+            var now = LocalStore.Now();
+            var message = LocalStore.BuildMessageJson(id, chatId, MyId, true, text, now, replyToId);
+            message["content"] = contentJson;
+            var json = message.ToJsonString();
+
+            _store.InsertMessage(new LocalStore.MessageRow
+            {
+                Id = id,
+                ChatId = chatId,
+                SenderId = MyId,
+                IsOutgoing = true,
+                Date = now,
+                EditDate = 0,
+                ReplyToId = replyToId,
+                Text = text,
+                ContentJson = json
+            });
 
             // After this response, as TDLib orders them: the message lands in the
             // chat's history and becomes its last message.
+            Post(() => EmitSentMessage(chatId, json));
+            return json;
+        }
+
+        private void EmitSentMessage(long chatId, string messageJson)
+        {
+            Emit(new JsonObject { ["@type"] = "updateNewMessage", ["message"] = JsonNode.Parse(messageJson) }.ToJsonString());
+            Emit(new JsonObject
+            {
+                ["@type"] = "updateChatLastMessage",
+                ["chat_id"] = chatId,
+                ["last_message"] = JsonNode.Parse(messageJson),
+                ["positions"] = new JsonArray { LocalStore.MainPosition() }
+            }.ToJsonString());
+        }
+
+        private static (JsonObject Content, string Text) BuildOutgoingContent(JsonObject? content)
+        {
+            if (content == null)
+            {
+                return (LocalStore.TextContentJson(string.Empty), string.Empty);
+            }
+
+            switch ((string?)content["@type"])
+            {
+                case "messageText":
+                    var text = ReadFormattedText(content["text"]);
+                    return (LocalStore.TextContentJson(text), text);
+                case "messagePhoto":
+                    var path = ReadLocalFilePath(content["photo"]);
+                    var caption = CaptionNode(content);
+                    return (PhotoContentJson(path, caption, ReadBool(content["show_caption_above_media"]), ReadBool(content["has_spoiler"])), ReadFormattedText(content["caption"]));
+                case "messageDocument":
+                    var documentPath = ReadLocalFilePath(content["document"]?["document"]);
+                    var documentCaption = CaptionNode(content);
+                    return (DocumentContentJson(documentPath, documentCaption), ReadFormattedText(content["caption"]));
+                default:
+                    // Other input types (voice, video, stickers, ...) degrade to an
+                    // empty text bubble until their builders land; the send still
+                    // round-trips instead of stalling the composer.
+                    return (LocalStore.TextContentJson(string.Empty), string.Empty);
+            }
+        }
+
+        private string EditMessageTextJson(JsonObject request)
+        {
+            var chatId = ReadLong(request["chat_id"]);
+            var messageId = ReadLong(request["message_id"]);
+            var row = _store.GetMessage(messageId);
+            if (row == null || row.ChatId != chatId)
+            {
+                return NotFoundJson;
+            }
+
+            var content = request["input_message_content"] as JsonObject;
+            var text = content != null ? ReadFormattedText(content["text"]) : row.Text;
+            var newContent = content != null && (string?)content["@type"] == "messageText"
+                ? LocalStore.TextContentJson(text)
+                : content?.DeepClone() as JsonObject ?? LocalStore.TextContentJson(text);
+
+            return ApplyEdit(row, newContent, text);
+        }
+
+        private string EditMessageCaptionJson(JsonObject request)
+        {
+            var chatId = ReadLong(request["chat_id"]);
+            var messageId = ReadLong(request["message_id"]);
+            var row = _store.GetMessage(messageId);
+            if (row == null || row.ChatId != chatId)
+            {
+                return NotFoundJson;
+            }
+
+            var caption = request["caption"]?.DeepClone() as JsonObject ?? FormattedEmptyJson();
+            var text = ReadFormattedText(request["caption"]);
+
+            if (JsonNode.Parse(row.ContentJson) is not JsonObject message)
+            {
+                return NotFoundJson;
+            }
+            if (message["content"] is not JsonObject messageContent)
+            {
+                message["content"] = LocalStore.TextContentJson(text);
+                return ApplyEdit(row, LocalStore.TextContentJson(text), text, message);
+            }
+
+            if (messageContent.ContainsKey("caption"))
+            {
+                messageContent["caption"] = caption;
+                if (messageContent.ContainsKey("show_caption_above_media"))
+                {
+                    messageContent["show_caption_above_media"] = ReadBool(request["show_caption_above_media"]);
+                }
+            }
+            else if ((string?)messageContent["@type"] == "messageText")
+            {
+                messageContent["text"] = caption;
+            }
+            else
+            {
+                return row.ContentJson;
+            }
+
+            return ApplyEdit(row, messageContent, text, message);
+        }
+
+        private string ApplyEdit(LocalStore.MessageRow row, JsonObject newContent, string text, JsonObject? message = null)
+        {
+            message ??= JsonNode.Parse(row.ContentJson) as JsonObject;
+            if (message == null)
+            {
+                return NotFoundJson;
+            }
+
+            var now = LocalStore.Now();
+            message["content"] = newContent;
+            message["edit_date"] = now;
+            var json = message.ToJsonString();
+
+            _store.UpdateMessageContent(row.Id, text, now, json);
+
+            var contentJson = newContent.ToJsonString();
             Post(() =>
             {
-                Emit(new JsonObject { ["@type"] = "updateNewMessage", ["message"] = JsonNode.Parse(json) }.ToJsonString());
                 Emit(new JsonObject
                 {
-                    ["@type"] = "updateChatLastMessage",
-                    ["chat_id"] = ChatId,
-                    ["last_message"] = JsonNode.Parse(json),
-                    ["positions"] = new JsonArray { MainPosition() }
+                    ["@type"] = "updateMessageContent",
+                    ["chat_id"] = row.ChatId,
+                    ["message_id"] = row.Id,
+                    ["new_content"] = JsonNode.Parse(contentJson)
+                }.ToJsonString());
+                Emit(new JsonObject
+                {
+                    ["@type"] = "updateMessageEdited",
+                    ["chat_id"] = row.ChatId,
+                    ["message_id"] = row.Id,
+                    ["edit_date"] = now
                 }.ToJsonString());
             });
 
             return json;
         }
 
-        private string GetUserJson(long userId)
+        private string DeleteMessagesJson(JsonObject request)
         {
-            if (userId == MyId)
+            var chatId = ReadLong(request["chat_id"]);
+            var ids = new List<long>();
+            if (request["message_ids"] is JsonArray array)
             {
-                return BuildUserJson(MyId, "Local", "User", "").ToJsonString();
-            }
-
-            if (userId == PeerId)
-            {
-                return BuildUserJson(PeerId, "Local", "Peer", "localpeer").ToJsonString();
-            }
-
-            return NotFoundJson;
-        }
-
-        private string? GetMessageJson(long chatId, long messageId)
-        {
-            if (chatId != ChatId)
-            {
-                return null;
-            }
-
-            foreach (var message in _messages)
-            {
-                if (message.Id == messageId)
+                foreach (var node in array)
                 {
-                    return message.Json;
+                    var id = ReadLong(node);
+                    var row = id != 0 ? _store.GetMessage(id) : null;
+                    if (row != null && row.ChatId == chatId)
+                    {
+                        ids.Add(id);
+                    }
                 }
             }
 
-            return null;
+            _store.DeleteMessages(ids);
+
+            if (ids.Count > 0)
+            {
+                var last = _store.GetLastMessage(chatId);
+                Post(() =>
+                {
+                    Emit(new JsonObject
+                    {
+                        ["@type"] = "updateDeleteMessages",
+                        ["chat_id"] = chatId,
+                        ["message_ids"] = ToJsonArray(ids),
+                        ["is_permanent"] = true,
+                        ["from_cache"] = false
+                    }.ToJsonString());
+                    Emit(BuildLastMessageUpdate(chatId, last));
+                });
+            }
+
+            return OkJson;
+        }
+
+        private string BuildLastMessageUpdate(long chatId, (long Id, string Json)? last)
+        {
+            var update = new JsonObject
+            {
+                ["@type"] = "updateChatLastMessage",
+                ["chat_id"] = chatId,
+                ["positions"] = new JsonArray { LocalStore.MainPosition() }
+            };
+            if (last != null)
+            {
+                update["last_message"] = JsonNode.Parse(last.Value.Json);
+            }
+            return update.ToJsonString();
+        }
+
+        private string CreateBasicGroupJson(JsonObject request)
+        {
+            var title = (string?)request["title"] ?? string.Empty;
+            var userIds = new List<long>();
+            if (request["user_ids"] is JsonArray array)
+            {
+                foreach (var node in array)
+                {
+                    userIds.Add(ReadLong(node));
+                }
+            }
+
+            var basicGroupId = _store.AllocateBasicGroupId();
+            var chatId = -basicGroupId;
+            var row = new LocalStore.ChatRow
+            {
+                Id = chatId,
+                Title = title.Length > 0 ? title : "New group",
+                TypeJson = "{\"@type\":\"chatTypeBasicGroup\",\"basic_group_id\":" + basicGroupId.ToString(CultureInfo.InvariantCulture) + "}",
+                PeerId = 0,
+                BasicGroupId = basicGroupId,
+                MemberCount = userIds.Count + 1
+            };
+            _store.InsertChat(row);
+
+            foreach (var userId in userIds)
+            {
+                if (userId != 0 && _store.GetUserJson(userId) == null)
+                {
+                    _store.UpsertUser(userId, LocalStore.BuildUserJson(userId, "User " + (userId % 100000).ToString(CultureInfo.InvariantCulture), string.Empty, string.Empty).ToJsonString());
+                }
+            }
+
+            Post(() => EmitChatRow(row));
+
+            return new JsonObject
+            {
+                ["@type"] = "createdBasicGroupChat",
+                ["chat_id"] = chatId,
+                ["failed_to_add_members"] = new JsonObject { ["@type"] = "failedToAddMembers", ["user_ids"] = new JsonArray() }
+            }.ToJsonString();
+        }
+
+        private string GetHistoryJson(long chatId, long fromMessageId, int offset, int limit)
+        {
+            if (_store.GetChat(chatId) == null)
+            {
+                return "{\"@type\":\"messages\",\"total_count\":0,\"messages\":[]}";
+            }
+
+            var (total, messages) = _store.GetHistory(chatId, fromMessageId, offset, limit);
+            return new JsonObject
+            {
+                ["@type"] = "messages",
+                ["total_count"] = total,
+                ["messages"] = ToJsonArray(messages)
+            }.ToJsonString();
+        }
+
+        private string SearchJson(long chatId, string query, long fromMessageId, int offset, int limit)
+        {
+            var (total, messages, next) = _store.Search(chatId, query, fromMessageId, offset, limit);
+            return new JsonObject
+            {
+                ["@type"] = "foundChatMessages",
+                ["total_count"] = total,
+                ["messages"] = ToJsonArray(messages),
+                ["next_from_message_id"] = next
+            }.ToJsonString();
         }
 
         private string GetMessagesJson(long chatId, JsonArray? messageIds)
         {
-            var messages = new JsonArray();
-            if (chatId == ChatId && messageIds != null)
+            var messages = new List<string>();
+            if (messageIds != null)
             {
                 foreach (var node in messageIds)
                 {
-                    var json = GetMessageJson(chatId, ReadLong(node));
-                    if (json != null)
+                    var row = _store.GetMessage(ReadLong(node));
+                    if (row != null && row.ChatId == chatId)
                     {
-                        messages.Add(JsonNode.Parse(json));
+                        messages.Add(row.ContentJson);
                     }
                 }
             }
@@ -388,72 +714,107 @@ namespace Telegram.Td
             {
                 ["@type"] = "messages",
                 ["total_count"] = messages.Count,
-                ["messages"] = messages
+                ["messages"] = ToJsonArray(messages)
             }.ToJsonString();
         }
 
-        private string GetHistoryJson(long chatId, long fromMessageId, int offset, int limit)
+        private static JsonObject PhotoContentJson(string path, JsonObject caption, bool showAbove, bool spoiler)
         {
-            if (chatId != ChatId)
-            {
-                return "{\"@type\":\"messages\",\"total_count\":0,\"messages\":[]}";
-            }
-
-            var (start, end) = SliceRange(_messages, fromMessageId, offset, limit);
-            var messages = new JsonArray();
-            for (int i = start; i < end; i++)
-            {
-                messages.Add(JsonNode.Parse(_messages[i].Json));
-            }
-
             return new JsonObject
             {
-                ["@type"] = "messages",
-                ["total_count"] = _messages.Count,
-                ["messages"] = messages
-            }.ToJsonString();
-        }
-
-        private string SearchJson(long chatId, string query, long fromMessageId, int offset, int limit)
-        {
-            var found = chatId == ChatId && query.Length > 0
-                ? _messages.Where(m => m.Json.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0).ToList()
-                : new List<(long Id, string Json)>();
-
-            var (start, end) = SliceRange(found, fromMessageId, offset, limit);
-            var messages = new JsonArray();
-            for (int i = start; i < end; i++)
-            {
-                messages.Add(JsonNode.Parse(found[i].Json));
-            }
-
-            return new JsonObject
-            {
-                ["@type"] = "foundChatMessages",
-                ["total_count"] = found.Count,
-                ["messages"] = messages,
-                ["next_from_message_id"] = end < found.Count && end > start ? found[end - 1].Id : 0L
-            }.ToJsonString();
-        }
-
-        // Newest first, from the first message older than from_message_id, moved -offset
-        // messages newer: TDLib leaves from_message_id itself out at offset 0, and the app
-        // finds the start of a chat by a backward load from its oldest message coming
-        // back empty. (Same paging contract as MockClient.GetHistory.)
-        private static (int Start, int End) SliceRange(List<(long Id, string Json)> messages, long fromMessageId, int offset, int limit)
-        {
-            var start = 0;
-            if (fromMessageId != 0)
-            {
-                while (start < messages.Count && messages[start].Id >= fromMessageId)
+                ["@type"] = "messagePhoto",
+                ["photo"] = new JsonObject
                 {
-                    start++;
-                }
+                    ["@type"] = "photo",
+                    ["id"] = "0",
+                    ["has_stickers"] = false,
+                    ["sizes"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["@type"] = "photoSize",
+                            ["type"] = "y",
+                            ["photo"] = FileJson(path),
+                            ["width"] = 0,
+                            ["height"] = 0,
+                            ["progressive_sizes"] = new JsonArray()
+                        }
+                    }
+                },
+                ["caption"] = caption,
+                ["show_caption_above_media"] = showAbove,
+                ["has_spoiler"] = spoiler
+            };
+        }
+
+        private static JsonObject DocumentContentJson(string path, JsonObject caption)
+        {
+            return new JsonObject
+            {
+                ["@type"] = "messageDocument",
+                ["document"] = new JsonObject
+                {
+                    ["@type"] = "document",
+                    ["id"] = 0L,
+                    ["file_name"] = Path.GetFileName(path),
+                    ["mime_type"] = "application/octet-stream",
+                    ["duration"] = 0,
+                    ["date"] = LocalStore.Now(),
+                    ["file"] = FileJson(path)
+                },
+                ["caption"] = caption
+            };
+        }
+
+        private static JsonObject FileJson(string path)
+        {
+            long size = 0;
+            try
+            {
+                size = new FileInfo(path).Length;
+            }
+            catch (Exception)
+            {
             }
 
-            start = Math.Max(0, start + offset);
-            var end = Math.Min(messages.Count, start + Math.Max(0, limit));
-            return (start, end);
+            return new JsonObject
+            {
+                ["@type"] = "file",
+                ["id"] = 0,
+                ["size"] = size,
+                ["expected_size"] = size,
+                ["local"] = new JsonObject
+                {
+                    ["@type"] = "localFile",
+                    ["path"] = path,
+                    ["can_be_downloaded"] = false,
+                    ["can_be_deleted"] = true,
+                    ["is_downloading_active"] = false,
+                    ["is_downloading_completed"] = true,
+                    ["download_offset"] = 0L,
+                    ["downloaded_prefix_size"] = 0L,
+                    ["downloaded_size"] = size
+                },
+                ["remote"] = new JsonObject
+                {
+                    ["@type"] = "remoteFile",
+                    ["id"] = string.Empty,
+                    ["unique_id"] = string.Empty,
+                    ["is_uploading_active"] = false,
+                    ["is_uploading_completed"] = true,
+                    ["uploaded_size"] = 0L
+                }
+            };
+        }
+
+        private static JsonObject CaptionNode(JsonObject content)
+        {
+            return content["caption"]?.DeepClone() as JsonObject ?? FormattedEmptyJson();
+        }
+
+        private static JsonObject FormattedEmptyJson()
+        {
+            return new JsonObject { ["@type"] = "formattedText", ["text"] = string.Empty, ["entities"] = new JsonArray() };
         }
 
         private static string GetOptionJson(string? name)
@@ -476,134 +837,44 @@ namespace Telegram.Td
             return "{\"@type\":\"error\",\"code\":" + code.ToString(CultureInfo.InvariantCulture) + ",\"message\":" + JsonValue.Create(message)!.ToJsonString() + "}";
         }
 
-        private JsonObject BuildChatJson()
+        private static JsonArray ToJsonArray(IEnumerable<string> jsons)
         {
-            var chat = new JsonObject
+            var array = new JsonArray();
+            foreach (var json in jsons)
             {
-                ["@type"] = "chat",
-                ["id"] = ChatId,
-                ["title"] = "Local Peer",
-                ["type"] = new JsonObject { ["@type"] = "chatTypePrivate", ["user_id"] = PeerId },
-                ["accent_color_id"] = 0,
-                ["background_custom_emoji_id"] = "0",
-                ["profile_accent_color_id"] = -1,
-                ["profile_background_custom_emoji_id"] = "0",
-                ["permissions"] = JsonNode.Parse(PermissionsJson),
-                ["positions"] = new JsonArray { MainPosition() },
-                ["chat_lists"] = new JsonArray(),
-                ["can_be_deleted_only_for_self"] = true,
-                ["notification_settings"] = JsonNode.Parse(NotificationSettingsJson),
-                ["available_reactions"] = JsonNode.Parse(AvailableReactionsJson),
-                ["video_chat"] = JsonNode.Parse(VideoChatJson),
-                ["client_data"] = string.Empty,
-                ["unread_count"] = 0
-            };
-
-            if (_messages.Count > 0)
-            {
-                chat["last_message"] = JsonNode.Parse(_messages[0].Json);
-                chat["last_read_inbox_message_id"] = _messages[0].Id;
-                chat["last_read_outbox_message_id"] = _messages[0].Id;
+                array.Add(JsonNode.Parse(json));
             }
-
-            return chat;
+            return array;
         }
 
-        private static JsonObject MainPosition()
+        private static JsonArray ToJsonArray(IEnumerable<long> ids)
         {
-            return new JsonObject
+            var array = new JsonArray();
+            foreach (var id in ids)
             {
-                ["@type"] = "chatPosition",
-                ["list"] = new JsonObject { ["@type"] = "chatListMain" },
-                ["order"] = "1000",
-                ["is_pinned"] = false
-            };
-        }
-
-        private static JsonObject BuildUserJson(long id, string firstName, string lastName, string username)
-        {
-            var usernames = new JsonObject
-            {
-                ["@type"] = "usernames",
-                ["active_usernames"] = username.Length > 0 ? new JsonArray { username } : new JsonArray(),
-                ["disabled_usernames"] = new JsonArray(),
-                ["editable_username"] = string.Empty,
-                ["collectible_usernames"] = new JsonArray()
-            };
-
-            return new JsonObject
-            {
-                ["@type"] = "user",
-                ["id"] = id,
-                ["first_name"] = firstName,
-                ["last_name"] = lastName,
-                ["usernames"] = usernames,
-                ["phone_number"] = string.Empty,
-                ["status"] = new JsonObject { ["@type"] = "userStatusRecently", ["by_my_privacy_settings"] = false },
-                ["background_custom_emoji_id"] = "0",
-                ["profile_accent_color_id"] = -1,
-                ["profile_background_custom_emoji_id"] = "0",
-                ["is_contact"] = true,
-                ["is_mutual_contact"] = true,
-                ["have_access"] = true,
-                ["type"] = new JsonObject { ["@type"] = "userTypeRegular" },
-                ["language_code"] = string.Empty
-            };
-        }
-
-        private static JsonObject BuildMessageJson(long id, long senderId, bool outgoing, string text, int date, long replyToMessageId)
-        {
-            var message = new JsonObject
-            {
-                ["@type"] = "message",
-                ["id"] = id,
-                ["sender_id"] = new JsonObject { ["@type"] = "messageSenderUser", ["user_id"] = senderId },
-                ["chat_id"] = ChatId,
-                ["date"] = date,
-                ["edit_date"] = 0,
-                ["is_outgoing"] = outgoing,
-                ["can_be_saved"] = true,
-                ["unread_reactions"] = new JsonArray(),
-                ["content"] = new JsonObject
-                {
-                    ["@type"] = "messageText",
-                    ["text"] = new JsonObject
-                    {
-                        ["@type"] = "formattedText",
-                        ["text"] = text,
-                        ["entities"] = new JsonArray()
-                    }
-                }
-            };
-
-            if (replyToMessageId != 0)
-            {
-                message["reply_to"] = new JsonObject
-                {
-                    ["@type"] = "messageReplyToMessage",
-                    ["chat_id"] = ChatId,
-                    ["message_id"] = replyToMessageId
-                };
+                array.Add(id);
             }
-
-            return message;
+            return array;
         }
 
-        private static int Now()
+        private static string ReadFormattedText(JsonNode? node)
         {
-            return (int)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            return node is JsonObject formatted ? (string?)formatted["text"] ?? string.Empty : string.Empty;
         }
 
-        // Reads an integer written either way TDLib writes one: int53 as a number, int64 as a string.
+        private static string ReadLocalFilePath(JsonNode? node)
+        {
+            return node is JsonObject file ? (string?)file["path"] ?? string.Empty : string.Empty;
+        }
+
+        private static bool ReadBool(JsonNode? node)
+        {
+            return node is JsonValue value && value.TryGetValue<bool>(out var result) && result;
+        }
+
         private static long ReadLong(JsonNode? node)
         {
-            if (node == null)
-            {
-                return 0;
-            }
-
-            var text = node.ToJsonString().Trim('"');
-            return long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long value) ? value : 0;
+            return LocalStore.ReadLong(node);
         }
     }
 }

@@ -111,6 +111,9 @@ namespace Telegram.Td
 #endif
         private readonly LocalClient? _local;
 
+        /// <summary>The local engine when running offline (this fork), otherwise null.</summary>
+        public LocalClient? Local => _local;
+
         public Client(ClientResultHandler updateHandler)
         {
             if (LocalClient.IsEnabled)
