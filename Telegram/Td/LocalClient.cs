@@ -117,7 +117,7 @@ namespace Telegram.Td
             {
                 // No language database on disk: the caller falls back to the strings
                 // the app ships with, exactly as it does for MockClient pack misses.
-                case GetLanguagePackString pack when IsChinese(pack.LanguageCode) && LocalZhStrings.TryGet(pack.Key, out var value):
+                case GetLanguagePackString pack when IsChinese(pack.LanguagePackId) && LocalZhStrings.TryGet(pack.Key, out var value):
                     return new LanguagePackStringValueOrdinary(value);
                 case GetLanguagePackString:
                     // Misses (and every other language) fall back to the app's embedded
